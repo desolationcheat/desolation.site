@@ -1,0 +1,1114 @@
+--[[
+    Project: BANKROLL MULTI-TOOL
+    Description: Advanced Visuals, Configuration System, and Silent Aim.
+]]
+
+local imgui = require 'mimgui'
+local ffi = require 'ffi'
+local encoding = require 'encoding'
+local vkeys = require 'vkeys'
+local json = require 'dkjson'
+local sampev = require "samp.events"
+local memory = require "memory"
+local vector3d = require "vector3d"
+
+encoding.default = 'CP1251'
+local u8 = encoding.UTF8
+
+-- ================= [ ГЛОБАЛЬНЫЕ ПУТИ ] =================
+local previewTexture = nil
+local imgPath = getWorkingDirectory() .. "\\lib\\mimgui\\preview bankroll.png"
+local config_dir = getWorkingDirectory() .. "\\config\\bankroll\\"
+
+if not doesDirectoryExist(config_dir) then
+    createDirectory(config_dir)
+end
+
+-- ================= [ ТЕХНИЧЕСКИЕ ПЕРЕМЕННЫЕ И FFI ] =================
+local getBonePosition = ffi.cast("int (__thiscall*)(void*, float*, int, bool)", 0x5E4280)
+
+function getFPS()
+    local addr = ffi.cast('uint32_t*', 0xB7CB50)
+    if addr ~= nil and addr[0] ~= 0 then
+        local fps = ffi.cast('float*', 0xB1E3EC)[0]
+        if fps > 0 and fps < 1000 then return math.floor(fps) end
+    end
+    return 0
+end
+
+local function Lerp(from, to, time)
+    return from + (to - from) * time
+end
+
+-- ВАЖНО: Функция для конвертации цвета ImGui в формат ARGB (чинит перепутанные цвета рендера)
+local function ImVec4toARGB(imvec4, alpha_override)
+    local a = alpha_override or math.floor(imvec4.w * 255)
+    local r = math.floor(imvec4.x * 255)
+    local g = math.floor(imvec4.y * 255)
+    local b = math.floor(imvec4.z * 255)
+    return bit.bor(bit.lshift(a, 24), bit.lshift(r, 16), bit.lshift(g, 8), b)
+end
+
+-- ================= [ ОБЪЕДИНЕННЫЕ СОСТОЯНИЯ ] =================
+local st = {
+    -- Aim
+    aim_state          = imgui.new.bool(false),
+    aim_drawfov        = imgui.new.bool(true),
+    aim_fov            = imgui.new.float(20.0),
+    aim_hit            = imgui.new.float(100.0),
+    aim_ignoreobj      = imgui.new.bool(false),
+    aim_ignoreveh      = imgui.new.bool(false),
+    aim_faketarget     = imgui.new.bool(true),
+    aim_maxfakedist    = imgui.new.int(30),
+    aim_cumbypass      = imgui.new.bool(false),
+    aim_syncrot        = imgui.new.bool(true),
+    aim_syncaimz       = imgui.new.bool(true),
+    aim_wallshot       = imgui.new.bool(false),
+    aim_fromthehip     = imgui.new.bool(false),
+    aim_minspread      = imgui.new.float(-0.05),
+    aim_maxspread      = imgui.new.float(0.05),
+
+    -- Visuals (Теперь по умолчанию выключены, чтобы не было каши)
+    alwaysWH           = imgui.new.bool(false),
+    boxStyleCombo      = imgui.new.int(0),
+    boxColor           = imgui.new.float[4](1.0, 0.71, 0.75, 1.0),
+    showNames          = imgui.new.bool(false),
+    showHpBar          = imgui.new.bool(false),
+    showWeapon         = imgui.new.bool(false), 
+    showHeadCircle     = imgui.new.bool(false),
+    showChams          = imgui.new.bool(false),
+    chamsColor         = imgui.new.float[4](0.6, 0.4, 0.8, 1.0),
+    showDiapazonList   = imgui.new.bool(true),
+
+    -- Misc & Watermark
+    showWatermark      = imgui.new.bool(true),
+    wmShowNick         = imgui.new.bool(true),
+    wmShowPing         = imgui.new.bool(true),
+    wmShowTime         = imgui.new.bool(true),
+    wmShowFPS          = imgui.new.bool(true),
+    wmOpacity          = imgui.new.int(238),
+
+    -- UI Settings
+    renderWindow       = imgui.new.bool(false),
+    currentLanguage    = imgui.new.int(0),
+    uiScale            = imgui.new.float(1.0),
+
+    -- Buffers
+    addFriendBuffer    = imgui.new.char[128](""),
+    configNameBuffer   = imgui.new.char[128](""),
+    authLoginBuf       = imgui.new.char[64](""),
+    authPassBuf        = imgui.new.char[64]("")
+}
+
+local ui = {
+    currentTheme = 4,
+    animAlpha = 0.0,
+    tabAlpha = 1.0,
+    animSpeed = 0.08,
+    nextTab = "Assist",
+    selectedTab = "Assist",
+    baseWidth = 750,
+    baseHeight = 500,
+    isLoggedIn = false,
+    authError = "",
+    isBootAnimating = false,
+    bootAnimProgress = 0.0
+}
+
+local validUsers = {
+    ["karadeu"] = "karadeu123123",
+    ["ryodeu"] = "ryodeu123123",
+    ["alexandrtokyo"] = "profik228"
+}
+
+-- ================= [ ДАННЫЕ AIM И ESP ] =================
+local last_target = 65535
+local shoots = 0
+local legit = nil
+local last_bone = nil
+local diapazonInGame = {}
+local friendsList = {}
+local configList = {}
+local myNick = "User"
+
+local targetBones = {
+    head = imgui.new.bool(true), neck = imgui.new.bool(false), spine = imgui.new.bool(true),
+    l_shoulder = imgui.new.bool(false), r_shoulder = imgui.new.bool(false),
+    l_elbow = imgui.new.bool(false), r_elbow = imgui.new.bool(false),
+    l_hand = imgui.new.bool(false), r_hand = imgui.new.bool(false),
+    pelvis = imgui.new.bool(true),
+    l_knee = imgui.new.bool(false), r_knee = imgui.new.bool(false),
+    l_foot = imgui.new.bool(false), r_foot = imgui.new.bool(false)
+}
+
+local skeleton = {
+    {n="head", id={8, 7}, x=150, y=70}, {n="neck", id={5}, x=150, y=100}, {n="spine", id={31}, x=150, y=150},
+    {n="l_shoulder", id={33}, x=110, y=120}, {n="r_shoulder", id={23}, x=190, y=120},
+    {n="l_elbow", id={32}, x=95, y=180}, {n="r_elbow", id={22}, x=205, y=180},
+    {n="l_hand", id={34}, x=80, y=230}, {n="r_hand", id={24}, x=220, y=230},
+    {n="pelvis", id={2, 41, 51}, x=150, y=220},
+    {n="l_knee", id={42}, x=135, y=300}, {n="r_knee", id={52}, x=165, y=300},
+    {n="l_foot", id={43, 44}, x=125, y=400}, {n="r_foot", id={53, 54}, x=175, y=400}
+}
+
+local weapons = {}
+function initWeapon(id, name, dist, damage) weapons[id] = { id = id, name = name, dist = dist, damage = damage } end
+initWeapon(22, "Colt 45", 35.0, 8.25)
+initWeapon(23, "Silenced 9mm", 35.0, 13.2)
+initWeapon(24, "Desert Eagle", 35.0, 46.2)
+initWeapon(25, "Shotgun", 40.0, 30)
+initWeapon(26, "Sawnoff", 35.0, 30)
+initWeapon(27, "Combat SG", 40.0, 30)
+initWeapon(28, "Uzi", 35.0, 6.6)
+initWeapon(29, "MP5", 45.0, 8.25)
+initWeapon(30, "AK-47", 70.0, 9.9)
+initWeapon(31, "M4", 90.0, 9.9)
+initWeapon(32, "Tec-9", 35.0, 6.6)
+initWeapon(33, "Rifle", 95.0, 24.75)
+initWeapon(34, "Sniper", 320.0, 41)
+initWeapon(38, "Minigun", 75.0, 46.2)
+
+local bones = {
+   { dots = { 31 }, name = "Chest" }, { dots = { 2, 41, 51 }, name = "Stomach" },
+   { dots = { 33, 32, 34, 35 }, name = "Left arm" }, { dots = { 23, 22, 34, 25 }, name = "Right arm" },
+   { dots = { 42, 43, 44 }, name = "Left leg" }, { dots = { 52, 53, 54 }, name = "Right Leg" },
+   { dots = { 8, 7 }, name = "Head" }
+}
+
+-- ================= [ СИСТЕМА ЛОКАЛИЗАЦИИ ] =================
+local lang = {
+    ru = {
+        assist = "ASSIST", visuals = "VISUALS", misc = "MISC",
+        diapazon = "DIAPAZON", configs = "CONFIGS", themes = "THEMES", about = "ABOUT",
+        wh_always = " Всегда активный Wallhack", boxes = " Тип Боксов",
+        names = " Имена игроков на экране",
+        hp = " Индикатор здоровья (HP Bar)", weapon = " Текущее оружие игрока",
+        box_col = "Цвет обводки бокса",
+        cfg_mgr = "Управление профилями настроек", cfg_name = "Имя нового профиля",
+        cfg_create = "Создать и сохранить конфиг",
+        diap_show = "Отображать список диапазона", friend_nick = "Ник игрока для поиска",
+        add_btn = "Добавить в мониторинг",
+        wm_show = " Включить ватермарку", wm_nick = " Показать мой никнейм",
+        wm_ping = " Показать текущий пинг",
+        wm_time = " Показать время системы", wm_fps = " Показать кадры в секунду",
+        theme_sel = "Выбор цветовой схемы интерфейса:",
+        scale_sel = "Масштабирование элементов (UI Scale):",
+        lang_sel = "Язык интерфейса:",
+        preview_title = "Предварительный просмотр",
+        chams = " Активировать Chams (Скелет)", chams_col = "Цвет Chams",
+        head_circle = " Кружок на голове"
+    },
+    en = {
+        assist = "ASSIST", visuals = "VISUALS", misc = "MISC",
+        diapazon = "DIAPAZON", configs = "CONFIGS", themes = "THEMES", about = "ABOUT",
+        wh_always = " Always Active Wallhack", boxes = " Box Style",
+        names = " Render Player Names",
+        hp = " Health Bar Indicator", weapon = " Show Active Weapon",
+        box_col = "Box Outline Color",
+        cfg_mgr = "Configuration Profile Manager", cfg_name = "New Profile Name",
+        cfg_create = "Create and Save Profile",
+        diap_show = "Display range list on UI", friend_nick = "Nickname to monitor",
+        add_btn = "Add to monitoring list",
+        wm_show = " Enable Overlay Watermark", wm_nick = " Display My Nickname",
+        wm_ping = " Display Connection Ping",
+        wm_time = " Display System Time", wm_fps = " Display Frames Per Second",
+        theme_sel = "Select Interface Theme:",
+        scale_sel = "Global UI Scaling Factor:",
+        lang_sel = "Select Interface Language:",
+        preview_title = "Model Preview",
+        chams = " Enable Player Chams", chams_col = "Chams Color",
+        head_circle = " Draw Head Circle"
+    }
+}
+
+local function t(key)
+    local active = st.currentLanguage[0] == 0 and lang.ru or lang.en
+    return u8(active[key] or key)
+end
+
+local weapon_names = {
+    [0]="Fist",[1]="Knuckles",[2]="Golf Club",[3]="Nite Stick",[4]="Knife",[5]="Bat",[6]="Shovel",
+    [7]="Pool Cue",[8]="Katana",[9]="Chainsaw",[22]="Colt 45",[23]="SD-Pistol",[24]="Deagle",
+    [25]="Shotgun",[26]="Sawnoff",[27]="Spas12",[28]="UZI",[29]="MP5",[30]="AK47",[31]="M4",
+    [32]="Tec9",[33]="Rifle",[34]="Sniper",[38]="Minigun"
+}
+
+local themes = {
+    { name = u8"Фиолетовая ночь", accent = imgui.ImVec4(0.60, 0.40, 0.80, 1.00) },
+    { name = u8"Синий иней", accent = imgui.ImVec4(0.20, 0.60, 1.00, 1.00) },
+    { name = u8"Красная ярость", accent = imgui.ImVec4(1.00, 0.30, 0.30, 1.00) },
+    { name = u8"Розовая мечта", accent = imgui.ImVec4(1.00, 0.71, 0.75, 1.00) },
+    { name = u8"Изумрудный лес", accent = imgui.ImVec4(0.00, 0.80, 0.40, 1.00) },
+    { name = u8"Солнечный апельсин", accent = imgui.ImVec4(1.00, 0.50, 0.10, 1.00) },
+    { name = u8"Темная сталь", accent = imgui.ImVec4(0.60, 0.65, 0.70, 1.00) }
+}
+
+-- ================= [ ФУНКЦИИ АИМБОТА И ХУКИ ] =================
+function writeWallshot(state)
+   for _, address in ipairs({ 0x00740701, 0x00740703, 0x00740709, 0x00740B49, 0x00740B4B, 0x00740B51, 0x0073620D, 0x0073620F, 0x00736215 }) do memory.write(address, state and 0 or 1, 1, true) end
+end
+
+function getSightPos()
+   if getCurrentCharWeapon(PLAYER_PED) == 34 then return vector2d(getScreenResolution()/2, getScreenResolution()/2) end
+   return vector2d(convertGameScreenCoordsToWindowScreenCoords(339.1, 179.1))
+end
+
+function getBodyPartCoordinates(id, handle)
+   local pedptr = getCharPointer(handle)
+   local vec = ffi.new("float[3]")
+   getBonePosition(ffi.cast("void*", pedptr), vec, id, true)
+   return vector3d(vec[0], vec[1], vec[2])
+end
+
+function getCamMode()
+   local aimptr = allocateMemory(31)
+   local _, pid = sampGetPlayerIdByCharHandle(PLAYER_PED)
+   sampStorePlayerAimData(pid, aimptr)
+   local cam_mode = memory.getuint8(aimptr, 0)
+   freeMemory(aimptr)
+   return cam_mode
+end
+
+function randomFloat(low, great) return low + math.random() * (great - low) end
+function vector2d(x, y) return { x = x, y = y } end
+function getWeapon() return weapons[getCurrentCharWeapon(PLAYER_PED)] end
+
+function sendWeaponSync(id)
+   if last_target == id then return end
+   local weapon = getWeapon()
+   if not weapon then return end
+   local bs = raknetNewBitStream()
+   raknetBitStreamWriteInt8(bs, 204)
+   raknetBitStreamWriteInt16(bs, id)
+   raknetBitStreamWriteInt16(bs, 65535)
+   raknetBitStreamWriteInt8(bs, getWeapontypeSlot(weapon.id))
+   raknetBitStreamWriteInt8(bs, weapon.id)
+   raknetBitStreamWriteInt16(bs, getAmmoInCharWeapon(PLAYER_PED, weapon.id))
+   raknetSendBitStream(bs)
+   raknetDeleteBitStream(bs)
+   last_target = id
+end
+
+function sampev.onSendPlayerSync(data)
+   if not st.aim_state[0] then return end
+   local cam_mode = getCamMode()
+   if legit and (cam_mode == 53 or cam_mode == 7 or cam_mode == 55) then sendWeaponSync(legit.id) else sendWeaponSync(65535) end
+   if not legit then return end
+   local weapon = getWeapon()
+   if not weapon or weapon.id == 24 or weapon.id == 26 or weapon.id == 28 or weapon.id == 32 then return end
+   if not isButtonPressed(player, 6) then cam_mode = 4 end
+   if not st.aim_syncrot[0] or (cam_mode ~= 53 and cam_mode ~= 7) or legit.dist < 2 or legit.dist > 80 then return end
+   local my_bone = getBodyPartCoordinates(23, PLAYER_PED)
+   local b, h = 0, 0
+   local a = getHeadingFromVector2d(legit.bone.x - my_bone.x, legit.bone.y - my_bone.y) * math.pi / 360.0
+   local c1, c2, c3 = math.cos(h), math.cos(a), math.cos(b)
+   local s1, s2, s3 = math.sin(h), math.sin(a), math.sin(b)
+   data.quaternion[0] = c1 * c2 * c3 - s1 * s2 * s3
+   data.quaternion[3] = -( c1 * s2 * c3 - s1 * c2 * s3 )
+end
+
+function sampev.onSendAimSync(data)
+   if not st.aim_state[0] or not legit or legit.dist < 2 or legit.dist > 80 then return true end
+   local my_bone = getBodyPartCoordinates(23, PLAYER_PED)
+   if st.aim_syncaimz[0] then
+      local d = vector2d(getDistanceBetweenCoords3d(legit.bone.x, legit.bone.y, my_bone.z, my_bone:get()), getDistanceBetweenCoords3d(my_bone.x, my_bone.y, legit.bone.z, my_bone:get()))
+      local aimZ = math.atan(math.abs(d.y/d.x))
+      data.aimZ = legit.bone.z > my_bone.z and -aimZ or aimZ
+   end
+   if st.aim_cumbypass[0] then
+      data.camFront = vector3d(0.0, 0.0, -0.1)
+      data.camPos = legit.bone
+   end
+end
+
+function sampev.onSendWeaponsUpdate(player_target, actor_target, weapons_data)
+   if st.aim_faketarget[0] and legit and st.aim_maxfakedist[0] > legit.dist then
+      last_target = legit.id; return { legit.id, 65535, weapons_data }
+   end
+   if player_target == 65535 then last_target = 65535 end
+end
+
+function sampev.onSendCameraTargetUpdate(object_id, vehicle_id, player_id, actor_id)
+   if st.aim_faketarget[0] and legit then return { 65535, 65535, legit.id, 65535 } end
+end
+
+function sampev.onSendBulletSync(data)
+   if not st.aim_state[0] or not legit or data.targetType == 1 or not doesCharExist(legit.ped) then return true end
+   local weapon = getWeapon()
+   if not weapon then return true end
+   if not st.aim_fromthehip[0] and not isCharInAnyCar(PLAYER_PED) and getCamMode() == 4 then return true end
+   shoots = shoots + 1
+   if st.aim_hit[0] < 100 and math.random(1, 100) >= st.aim_hit[0] then return true end
+   local ped_coords = vector3d(getCharCoordinates(legit.ped))
+   local my_coords = vector3d(getCharCoordinates(PLAYER_PED))
+   if legit.dist > weapon.dist or isCharDead(legit.ped) or sampIsPlayerPaused(legit.id) then return true end
+   local rand = vector3d(randomFloat(st.aim_minspread[0], st.aim_maxspread[0]), randomFloat(st.aim_minspread[0], st.aim_maxspread[0]), randomFloat(st.aim_minspread[0], st.aim_maxspread[0]))
+   data.targetType = 1; data.targetId = legit.id
+   data.target = ped_coords + rand; data.center = legit.bone - ped_coords + rand
+   for bodypart, bone in ipairs(bones) do
+      for _, dot in ipairs(bone.dots) do
+         if dot == legit.bone_num then
+            lua_thread.create(function() wait(1) sampSendGiveDamage(legit.id, weapon.damage, weapon.id, bodypart + 2) end)
+            return
+         end
+      end
+   end
+end
+
+-- ================= [ ФУНКЦИИ УПРАВЛЕНИЯ КОНФИГАМИ ] =================
+function updateConfigList()
+    configList = {}
+    local handle, file = findFirstFile(config_dir .. "*.json")
+    if handle then
+        table.insert(configList, tostring(file))
+        while true do
+            local next_file = findNextFile(handle)
+            if not next_file then break end
+            table.insert(configList, tostring(next_file))
+        end
+        findClose(handle)
+    end
+end
+
+function saveConfig(name)
+    local path = config_dir .. name .. ".json"
+    local f = io.open(path, "w")
+    if f then
+        local tBonesSave = {}
+        for k, v in pairs(targetBones) do tBonesSave[k] = v[0] end
+        local data = {
+            theme = ui.currentTheme, friends = friendsList,
+            watermark = st.showWatermark[0], wmNick = st.wmShowNick[0],
+            wmPing = st.wmShowPing[0], wmTime = st.wmShowTime[0], wmFPS = st.wmShowFPS[0],
+            boxStyle = st.boxStyleCombo[0], names = st.showNames[0], hp = st.showHpBar[0], weapon = st.showWeapon[0],
+            alwayswh = st.alwaysWH[0], diapazonList = st.showDiapazonList[0], headCircle = st.showHeadCircle[0], chams = st.showChams[0],
+            boxCol = {tonumber(st.boxColor[0]), tonumber(st.boxColor[1]), tonumber(st.boxColor[2]), tonumber(st.boxColor[3])},
+            chamsCol = {tonumber(st.chamsColor[0]), tonumber(st.chamsColor[1]), tonumber(st.chamsColor[2]), tonumber(st.chamsColor[3])},
+            lang = st.currentLanguage[0], scale = st.uiScale[0], wmAlpha = st.wmOpacity[0],
+            aim_state = st.aim_state[0], aim_drawfov = st.aim_drawfov[0], aim_fov = st.aim_fov[0], aim_hit = st.aim_hit[0],
+            aim_ignoreobj = st.aim_ignoreobj[0], aim_ignoreveh = st.aim_ignoreveh[0], aim_faketarget = st.aim_faketarget[0],
+            aim_cumbypass = st.aim_cumbypass[0], aim_syncrot = st.aim_syncrot[0], aim_syncaimz = st.aim_syncaimz[0],
+            aim_wallshot = st.aim_wallshot[0], aim_fromthehip = st.aim_fromthehip[0], targetBones = tBonesSave
+        }
+        f:write(json.encode(data, { indent = true })); f:close(); updateConfigList()
+    end
+end
+
+function loadConfig(name)
+    local path = config_dir .. name .. (name:find("%.json") and "" or ".json")
+    if doesFileExist(path) then
+        local f = io.open(path, "r")
+        if f then
+            local data = json.decode(f:read("*a"))
+            f:close()
+            if data then
+                ui.currentTheme = data.theme or 4
+                friendsList = data.friends or {}
+                st.showWatermark[0] = data.watermark or true
+                st.wmShowNick[0] = data.wmNick or true; st.wmShowPing[0] = data.wmPing or true
+                st.wmShowTime[0] = data.wmTime or true; st.wmShowFPS[0] = data.wmFPS or true
+                st.boxStyleCombo[0] = data.boxStyle or 0
+                st.showNames[0] = data.names or false; st.showHpBar[0] = data.hp or false
+                st.showHeadCircle[0] = data.headCircle or false; st.showChams[0] = data.chams or false
+                st.alwaysWH[0] = data.alwayswh or false; st.showDiapazonList[0] = data.diapazonList or true
+                st.showWeapon[0] = data.weapon or false; st.currentLanguage[0] = data.lang or 0
+                st.uiScale[0] = data.scale or 1.0; st.wmOpacity[0] = data.wmAlpha or 238
+                if data.boxCol then st.boxColor[0], st.boxColor[1], st.boxColor[2], st.boxColor[3] = data.boxCol[1], data.boxCol[2], data.boxCol[3], data.boxCol[4] end
+                if data.chamsCol then st.chamsColor[0], st.chamsColor[1], st.chamsColor[2], st.chamsColor[3] = data.chamsCol[1], data.chamsCol[2], data.chamsCol[3], data.chamsCol[4] end
+                
+                st.aim_state[0] = data.aim_state or false; st.aim_drawfov[0] = data.aim_drawfov or true
+                st.aim_fov[0] = data.aim_fov or 20.0; st.aim_hit[0] = data.aim_hit or 100.0
+                st.aim_ignoreobj[0] = data.aim_ignoreobj or false; st.aim_ignoreveh[0] = data.aim_ignoreveh or false
+                st.aim_faketarget[0] = data.aim_faketarget or true; st.aim_cumbypass[0] = data.aim_cumbypass or false
+                st.aim_syncrot[0] = data.aim_syncrot or true; st.aim_syncaimz[0] = data.aim_syncaimz or true
+                st.aim_wallshot[0] = data.aim_wallshot or false; st.aim_fromthehip[0] = data.aim_fromthehip or false
+                writeWallshot(st.aim_wallshot[0])
+                if data.targetBones then for k, v in pairs(data.targetBones) do if targetBones[k] ~= nil then targetBones[k][0] = v end end end
+            end
+        end
+    end
+end
+
+-- ================= [ ВНЕШНИЙ ВИД (ИКОНКИ И СТИЛЬ) ] =================
+local function drawTabIcon(draw_list, pos, type, size, color)
+    local center = imgui.ImVec2(pos.x + size/2, pos.y + size/2)
+    local s = size * 0.4
+    local thick = 2.0
+
+    if type == "Assist" then
+        local customCenter = imgui.ImVec2(center.x + 3, center.y)
+        local r = s * 0.9
+        local lineLen = s * 0.5
+        local gap = s * 0.2
+        draw_list:AddCircle(customCenter, r, color, 32, thick)
+        draw_list:AddLine(imgui.ImVec2(customCenter.x, customCenter.y - gap), imgui.ImVec2(customCenter.x, customCenter.y - gap - lineLen), color, thick)
+        draw_list:AddLine(imgui.ImVec2(customCenter.x, customCenter.y + gap), imgui.ImVec2(customCenter.x, customCenter.y + gap + lineLen), color, thick)
+        draw_list:AddLine(imgui.ImVec2(customCenter.x - gap, customCenter.y), imgui.ImVec2(customCenter.x - gap - lineLen, customCenter.y), color, thick)
+        draw_list:AddLine(imgui.ImVec2(customCenter.x + gap, customCenter.y), imgui.ImVec2(customCenter.x + gap + lineLen, customCenter.y), color, thick)
+        draw_list:AddCircleFilled(customCenter, 1.5, color, 12)
+    elseif type == "Visuals" then
+        local p1 = imgui.ImVec2(center.x - s, center.y)
+        local p2 = imgui.ImVec2(center.x + s, center.y)
+        local cp1 = imgui.ImVec2(center.x, center.y - s)
+        local cp2 = imgui.ImVec2(center.x, center.y + s)
+        draw_list:AddBezierCurve(p1, cp1, cp1, p2, color, thick, 20)
+        draw_list:AddBezierCurve(p1, cp2, cp2, p2, color, thick, 20)
+        draw_list:AddCircleFilled(center, s * 0.35, color, 20)
+    elseif type == "Misc" then
+        local teeth = 8
+        for i = 0, teeth - 1 do
+            local angle = i * (math.pi * 2 / teeth)
+            local outer = imgui.ImVec2(center.x + math.cos(angle) * s, center.y + math.sin(angle) * s)
+            local inner = imgui.ImVec2(center.x + math.cos(angle) * (s*0.6), center.y + math.sin(angle) * (s*0.6))
+            draw_list:AddLine(inner, outer, color, thick * 1.5)
+        end
+        draw_list:AddCircle(center, s * 0.6, color, 20, thick)
+        draw_list:AddCircle(center, s * 0.2, color, 12, thick)
+    elseif type == "Diapazon" then
+        local lineW = s * 1.4
+        local space = s * 0.6
+        for i = -1, 1 do
+            local y = center.y + i * space
+            draw_list:AddCircleFilled(imgui.ImVec2(center.x - lineW/2 - s*0.3, y), thick, color)
+            draw_list:AddLine(imgui.ImVec2(center.x - lineW/2, y), imgui.ImVec2(center.x + lineW/2, y), color, thick)
+        end
+    elseif type == "Configs" then
+        draw_list:AddRect(imgui.ImVec2(center.x - s, center.y - s*0.7), imgui.ImVec2(center.x + s, center.y + s), color, 3.0, 15, thick)
+        draw_list:AddRectFilled(imgui.ImVec2(center.x - s*0.5, center.y - s*1.1), imgui.ImVec2(center.x + s*0.5, center.y - s*0.7), color, 2.0, 3)
+    elseif type == "Themes" then
+        draw_list:AddCircle(center, s, color, 32, thick)
+        for i = 0, 4 do
+            local angle = i * (math.pi * 2 / 5)
+            draw_list:AddCircleFilled(imgui.ImVec2(center.x + math.cos(angle)*s*0.6, center.y + math.sin(angle)*s*0.6), s*0.25, color)
+        end
+    elseif type == "About" then
+        draw_list:AddCircle(center, s, color, 24, thick)
+        draw_list:AddText(imgui.ImVec2(center.x - imgui.CalcTextSize("i").x/2, center.y - s*0.8), color, "i")
+    end
+end
+
+-- ДОБАВЛЕНО: Новый ромбовидный логотип (как на референсе)
+local function drawBankrollLogo(draw_list, center, radius, accentU32, animAlpha)
+    local sc = radius * 1.3
+    local thick = 3.5 * st.uiScale[0]
+    local whiteU32 = imgui.ColorConvertFloat4ToU32(imgui.ImVec4(1.0, 1.0, 1.0, animAlpha))
+    
+    -- Внешний белый ромб
+    local p1 = imgui.ImVec2(center.x, center.y - sc)
+    local p2 = imgui.ImVec2(center.x + sc, center.y)
+    local p3 = imgui.ImVec2(center.x, center.y + sc)
+    local p4 = imgui.ImVec2(center.x - sc, center.y)
+    draw_list:AddQuad(p1, p2, p3, p4, whiteU32, thick)
+    
+    -- Внутренний красный ромб (залитый)
+    local s_in = sc * 0.55
+    local in1 = imgui.ImVec2(center.x, center.y - s_in)
+    local in2 = imgui.ImVec2(center.x + s_in, center.y)
+    local in3 = imgui.ImVec2(center.x, center.y + s_in)
+    local in4 = imgui.ImVec2(center.x - s_in, center.y)
+    draw_list:AddQuadFilled(in1, in2, in3, in4, accentU32)
+end
+
+function applyDesolationStyle(alpha)
+    local style = imgui.GetStyle()
+    local theme = themes[ui.currentTheme] or themes[1]
+    local sc = st.uiScale[0]
+    
+    style.Alpha = alpha
+    style.WindowRounding = 10.0 * sc
+    style.ChildRounding = 6.0 * sc
+    style.FrameRounding = 4.0 * sc
+    style.WindowPadding = imgui.ImVec2(0, 0)
+    style.ItemSpacing = imgui.ImVec2(10 * sc, 10 * sc)
+    imgui.GetIO().FontGlobalScale = sc
+
+    local colors = style.Colors
+    colors[imgui.Col.WindowBg] = imgui.ImVec4(0.04, 0.04, 0.04, 0.98)
+    colors[imgui.Col.ChildBg] = imgui.ImVec4(0.07, 0.07, 0.07, 0.60)
+    colors[imgui.Col.FrameBg] = imgui.ImVec4(0.12, 0.12, 0.12, 1.00)
+    colors[imgui.Col.CheckMark] = theme.accent
+    colors[imgui.Col.SliderGrab] = theme.accent
+    colors[imgui.Col.Button] = imgui.ImVec4(theme.accent.x, theme.accent.y, theme.accent.z, 0.20)
+    colors[imgui.Col.ButtonHovered] = imgui.ImVec4(theme.accent.x, theme.accent.y, theme.accent.z, 0.20)
+    colors[imgui.Col.ButtonActive] = imgui.ImVec4(theme.accent.x, theme.accent.y, theme.accent.z, 0.40)
+    colors[imgui.Col.Header] = imgui.ImVec4(theme.accent.x, theme.accent.y, theme.accent.z, 0.30)
+    colors[imgui.Col.HeaderHovered] = imgui.ImVec4(0, 0, 0, 0)
+    colors[imgui.Col.HeaderActive] = imgui.ImVec4(theme.accent.x, theme.accent.y, theme.accent.z, 0.20)
+    colors[imgui.Col.Text] = imgui.ImVec4(0.95, 0.95, 0.95, 1.00)
+    colors[imgui.Col.Separator] = imgui.ImVec4(1.0, 1.0, 1.0, 0.05)
+end
+
+-- ================= [ ФУНКЦИИ ВНЕШНЕГО РЕНДЕРА (ESP) ] =================
+local function drawStylishWatermark(font, login, color)
+    local sw, sh = getScreenResolution()
+    local themeCol = themes[ui.currentTheme] or themes[1]
+    
+    -- ИСПРАВЛЕНО: Теперь используем правильный конвертер ARGB для рендера Moonloader
+    local accentARGB = ImVec4toARGB(themeCol.accent, st.wmOpacity[0])
+    
+    local parts = {"Bankroll Mafia"}
+    if st.wmShowFPS[0] then table.insert(parts, string.format("%d FPS", getFPS())) end
+    table.insert(parts, ffi.string(st.authLoginBuf))
+    if st.wmShowPing[0] then
+        local _, id = sampGetPlayerIdByCharHandle(PLAYER_PED)
+        table.insert(parts, (id and sampGetPlayerPing(id) or 0) .. " ms")
+    end
+
+    if st.wmShowTime[0] then table.insert(parts, os.date("%H:%M:%S")) end
+    
+    local fullText = table.concat(parts, "  |  ")
+    local textLen = renderGetFontDrawTextLength(font, fullText)
+    local boxW, boxH = textLen + 34, 28
+    local posX, posY = sw - boxW - 20, 20
+    local finalAlpha = bit.lshift(st.wmOpacity[0], 24)
+    
+    renderDrawBox(posX, posY, boxW, boxH, bit.bor(finalAlpha, 0x0A0A0A))
+    renderDrawBox(posX, posY, boxW, 2, accentARGB)
+    renderFontDrawText(font, fullText, posX + 17, posY + 7, color)
+end
+
+local function draw3DBox(ped, rBoxCol)
+    local x, y, z = getCharCoordinates(ped)
+    local angle = getCharHeading(ped)
+    local rad = math.rad(angle)
+    local c, s = math.cos(rad), math.sin(rad)
+    local w, d, h1, h2 = 0.35, 0.35, -1.0, 1.0
+    local pts = {
+        {x + w*c - d*s, y + w*s + d*c, z + h1}, {x - w*c - d*s, y - w*s + d*c, z + h1},
+        {x - w*c + d*s, y - w*s - d*c, z + h1}, {x + w*c + d*s, y + w*s - d*c, z + h1},
+        {x + w*c - d*s, y + w*s + d*c, z + h2}, {x - w*c - d*s, y - w*s + d*c, z + h2},
+        {x - w*c + d*s, y - w*s - d*c, z + h2}, {x + w*c + d*s, y + w*s - d*c, z + h2}
+    }
+    local spts = {}
+    for i=1, 8 do
+        local sx, sy = convert3DCoordsToScreen(pts[i][1], pts[i][2], pts[i][3])
+        spts[i] = {sx, sy}
+    end
+    local lines = { {1,2},{2,3},{3,4},{4,1}, {5,6},{6,7},{7,8},{8,5}, {1,5},{2,6},{3,7},{4,8} }
+    for _, l in ipairs(lines) do renderDrawLine(spts[l[1]][1], spts[l[1]][2], spts[l[2]][1], spts[l[2]][2], 1, rBoxCol) end
+end
+
+local function drawSkeletonChams(ped, rChamsCol)
+    local skeletonMap = { {8, 5}, {5, 31}, {31, 2}, {2, 41}, {41, 42}, {42, 43}, {2, 51}, {51, 52}, {52, 53}, {31, 33}, {33, 32}, {32, 34}, {31, 23}, {23, 22}, {22, 24} }
+    for _, bonePair in ipairs(skeletonMap) do
+        local b1 = getBodyPartCoordinates(bonePair[1], ped)
+        local b2 = getBodyPartCoordinates(bonePair[2], ped)
+        local x1, y1 = convert3DCoordsToScreen(b1.x, b1.y, b1.z)
+        local x2, y2 = convert3DCoordsToScreen(b2.x, b2.y, b2.z)
+        renderDrawLine(x1, y1, x2, y2, 2, rChamsCol)
+    end
+end
+
+function drawVisuals(ped, id, name, isGen, f1)
+    if isGen then
+        local x, y, z = getCharCoordinates(ped)
+        if isPointOnScreen(x, y, z, 1.0) then
+            local pColor = bit.bor(bit.band(sampGetPlayerColor(id), 0xFFFFFF), 0xFF000000)
+            local sx, sy = convert3DCoordsToScreen(x, y, z + 1.1)
+            local _, bsy = convert3DCoordsToScreen(x, y, z - 1.1)
+            local h, w = bsy - sy, (bsy - sy) / 2.0
+            
+            -- ИСПРАВЛЕНО: Конвертер ARGB гарантирует совпадение цвета меню и ВХ
+            local rBoxCol = ImVec4toARGB(imgui.ImVec4(st.boxColor[0], st.boxColor[1], st.boxColor[2], st.boxColor[3]))
+            local rChamsCol = ImVec4toARGB(imgui.ImVec4(st.chamsColor[0], st.chamsColor[1], st.chamsColor[2], st.chamsColor[3]))
+
+            if st.showChams[0] then drawSkeletonChams(ped, rChamsCol) end
+            if st.showHeadCircle[0] then
+                local head = getBodyPartCoordinates(8, ped)
+                local hx, hy = convert3DCoordsToScreen(head.x, head.y, head.z)
+                renderDrawPolygon(hx, hy, 4, 4, 16, 0, rBoxCol)
+            end
+
+            if st.boxStyleCombo[0] == 1 then
+                renderDrawLine(sx - w/2, sy, sx + w/2, sy, 1, rBoxCol); renderDrawLine(sx - w/2, sy + h, sx + w/2, sy + h, 1, rBoxCol)
+                renderDrawLine(sx - w/2, sy, sx - w/2, sy + h, 1, rBoxCol); renderDrawLine(sx + w/2, sy, sx + w/2, sy + h, 1, rBoxCol)
+            elseif st.boxStyleCombo[0] == 2 then draw3DBox(ped, rBoxCol) end
+            
+            if st.showHpBar[0] then
+                local hp = sampGetPlayerHealth(id)
+                renderDrawBox(sx - w/2 - 8, sy, 3, h, 0x99000000)
+                local hpCol = hp > 50 and 0xFF00FF00 or (hp > 20 and 0xFFFFFF00 or 0xFFFF0000)
+                renderDrawBox(sx - w/2 - 8, sy + (h*(1-(hp/100))), 3, h*(hp/100), hpCol)
+            end
+            
+            if st.showNames[0] then
+                local dist = getDistanceBetweenCoords3d(x, y, z, getCharCoordinates(PLAYER_PED))
+                local finalStr = string.format("%s (%d) [%.1fm]", name, id, dist)
+                renderFontDrawText(f1, finalStr, sx - (renderGetFontDrawTextLength(f1, finalStr)/2), sy - 22, pColor)
+            end
+            
+            if st.showWeapon[0] then
+                -- ИСПРАВЛЕНО: Безопасное чтение оружия, больше не вызывает краш
+                local wp = getCurrentCharWeapon(ped)
+                local wName = weapon_names[wp] or "Unknown"
+                renderFontDrawText(f1, wName, sx - (renderGetFontDrawTextLength(f1, wName)/2), bsy + 6, 0xFFE0E0E0)
+            end
+        end
+    end
+end
+
+-- ================= [ ГЛАВНЫЙ ЦИКЛ IMG UI ] =================
+local function drawPreviewSkeleton(pDl, pPos, sc, colorU32)
+    local skeletonPreviewMap = {
+        {"head", "neck"}, {"neck", "spine"}, {"spine", "pelvis"},
+        {"neck", "l_shoulder"}, {"l_shoulder", "l_elbow"}, {"l_elbow", "l_hand"},
+        {"neck", "r_shoulder"}, {"r_shoulder", "r_elbow"}, {"r_elbow", "r_hand"},
+        {"pelvis", "l_knee"}, {"l_knee", "l_foot"},
+        {"pelvis", "r_knee"}, {"r_knee", "r_foot"}
+    }
+    local boneCoords = {}
+    for _, bone in ipairs(skeleton) do
+        boneCoords[bone.n] = imgui.ImVec2(pPos.x + bone.x * sc, pPos.y + bone.y * sc)
+    end
+
+    for _, pair in ipairs(skeletonPreviewMap) do
+        local p1 = boneCoords[pair[1]]
+        local p2 = boneCoords[pair[2]]
+        if p1 and p2 then
+            pDl:AddLine(p1, p2, colorU32, 2.0 * sc)
+        end
+    end
+end
+
+-- ИСПРАВЛЕНО: Математика изометрии превью бокса для нормального объема
+local function drawPreview3DBox(pDl, pPos, sc, colorU32)
+    local center_x = pPos.x + 150 * sc
+    local center_y = pPos.y + 240 * sc
+    local w, h, d = 70 * sc, 320 * sc, 35 * sc
+    
+    local off_x, off_y = d * 0.8, d * 0.5
+    
+    -- Bottom
+    local p1 = { x = center_x - w/2, y = center_y + h/2 }
+    local p2 = { x = center_x + w/2, y = center_y + h/2 }
+    local p3 = { x = p2.x + off_x, y = p2.y - off_y }
+    local p4 = { x = p1.x + off_x, y = p1.y - off_y }
+    
+    -- Top
+    local p5 = { x = p1.x, y = center_y - h/2 }
+    local p6 = { x = p2.x, y = center_y - h/2 }
+    local p7 = { x = p3.x, y = p3.y - h }
+    local p8 = { x = p4.x, y = p4.y - h }
+
+    local pts = {p1, p2, p3, p4, p5, p6, p7, p8}
+    local lines = { {1,2},{2,3},{3,4},{4,1}, {5,6},{6,7},{7,8},{8,5}, {1,5},{2,6},{3,7},{4,8} }
+    
+    for _, l in ipairs(lines) do
+        pDl:AddLine(imgui.ImVec2(pts[l[1]].x, pts[l[1]].y), imgui.ImVec2(pts[l[2]].x, pts[l[2]].y), colorU32, 1.5 * sc)
+    end
+end
+
+imgui.OnFrame(function() return st.renderWindow[0] or ui.animAlpha > 0.01 or (not ui.isLoggedIn) or ui.isBootAnimating end, function()
+    local sw, sh = getScreenResolution()
+
+    -- ОКНО АВТОРИЗАЦИИ
+    if not ui.isLoggedIn then
+        imgui.SetNextWindowPos(imgui.ImVec2(sw/2, sh/2), imgui.Cond.Always, imgui.ImVec2(0.5, 0.5))
+        imgui.SetNextWindowSize(imgui.ImVec2(300, 200), imgui.Cond.Always)
+        applyDesolationStyle(1.0)
+        imgui.Begin("##AuthWindow", nil, imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize + imgui.WindowFlags.NoMove)
+            imgui.SetCursorPosY(20); imgui.SetCursorPosX((300 - imgui.CalcTextSize("bankroll auth").x) / 2)
+            imgui.Text("bankroll auth"); imgui.Separator()
+            imgui.SetCursorPosX(25); imgui.SetCursorPosY(60); imgui.PushItemWidth(250)
+            imgui.InputTextWithHint("##l", "Login", st.authLoginBuf, 64)
+            imgui.SetCursorPosX(25); imgui.SetCursorPosY(100)
+            imgui.InputTextWithHint("##p", "Password", st.authPassBuf, 64, imgui.InputTextFlags.Password)
+            imgui.PopItemWidth()
+
+            if #ui.authError > 0 then
+                imgui.SetCursorPosX((300 - imgui.CalcTextSize(ui.authError).x) / 2)
+                imgui.TextColored(imgui.ImVec4(1, 0.2, 0.2, 1), ui.authError)
+            end
+
+            imgui.SetCursorPosX(25); imgui.SetCursorPosY(150)
+            if imgui.Button("LOGIN", imgui.ImVec2(250, 35)) then
+                local l, p = ffi.string(st.authLoginBuf), ffi.string(st.authPassBuf)
+                if validUsers[l] and validUsers[l] == p then
+                    ui.isLoggedIn = true; ui.isBootAnimating = true; ui.bootAnimProgress = 0.0; ui.authError = ""
+                else ui.authError = "Invalid credentials!" end
+            end
+        imgui.End()
+        return
+    end
+
+    -- АНИМАЦИЯ ПРИ ВХОДЕ
+    if ui.isBootAnimating then
+        ui.bootAnimProgress = ui.bootAnimProgress + 0.005
+        local alpha = 1.0
+        if ui.bootAnimProgress > 0.7 then alpha = (1.0 - ui.bootAnimProgress) / 0.3 end
+        if ui.bootAnimProgress >= 1.0 then
+            ui.isBootAnimating = false; st.renderWindow[0] = true; sampSetCursorMode(3)
+        else
+            imgui.SetNextWindowPos(imgui.ImVec2(0, 0)); imgui.SetNextWindowSize(imgui.ImVec2(sw, sh))
+            imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0,0,0,alpha))
+            imgui.Begin("##BootBg", nil, imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize + imgui.WindowFlags.NoMove + imgui.WindowFlags.NoBackground)
+            imgui.End(); imgui.PopStyleColor()
+        end
+        return
+    end
+
+    -- ОСНОВНОЙ ИНТЕРФЕЙС
+    if previewTexture == nil and doesFileExist(imgPath) then previewTexture = imgui.CreateTextureFromFile(imgPath) end
+
+    ui.animAlpha = Lerp(ui.animAlpha, st.renderWindow[0] and 1.0 or 0.0, ui.animSpeed)
+    if ui.nextTab ~= ui.selectedTab then
+        ui.tabAlpha = Lerp(ui.tabAlpha, 0.0, ui.animSpeed * 2.5)
+        if ui.tabAlpha < 0.05 then ui.selectedTab = ui.nextTab end
+    else ui.tabAlpha = Lerp(ui.tabAlpha, 1.0, ui.animSpeed * 2.5) end
+
+    applyDesolationStyle(ui.animAlpha)
+    local theme = themes[ui.currentTheme] or themes[1]
+    local accentU32 = imgui.ColorConvertFloat4ToU32(imgui.ImVec4(theme.accent.x, theme.accent.y, theme.accent.z, theme.accent.w * ui.animAlpha))
+    local sc = st.uiScale[0]
+    local size = imgui.ImVec2(ui.baseWidth * sc, ui.baseHeight * sc)
+    
+    local mainPos, mainSize
+    imgui.SetNextWindowSize(size, imgui.Cond.Always)
+    imgui.Begin("##bankroll_main", nil, imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize)
+        mainPos, mainSize = imgui.GetWindowPos(), imgui.GetWindowSize()
+        local dl = imgui.GetWindowDrawList()
+        
+        imgui.BeginChild("##Sidebar", imgui.ImVec2(80 * sc, size.y), true)
+            imgui.SetCursorPosY(20 * sc)
+            drawBankrollLogo(dl, imgui.ImVec2(mainPos.x + 40 * sc, mainPos.y + 35 * sc), 18 * sc, accentU32, ui.animAlpha)
+            imgui.SetCursorPos(imgui.ImVec2(20 * sc, 15 * sc))
+            if imgui.InvisibleButton("##logoBtn", imgui.ImVec2(40*sc, 40*sc)) then ui.nextTab = "About" end
+            imgui.SetCursorPosY(80 * sc)
+            
+            local tabs = { {id="Assist"}, {id="Visuals"}, {id="Misc"}, {id="Diapazon"}, {id="Configs"}, {id="Themes"} }
+            for _, tab in ipairs(tabs) do
+                imgui.SetCursorPosX(15 * sc)
+                local isActive = ui.nextTab == tab.id
+                local cPos = imgui.GetCursorScreenPos()
+                imgui.PushStyleColor(imgui.Col.HeaderHovered, imgui.ImVec4(0,0,0,0)); imgui.PushStyleColor(imgui.Col.HeaderActive, imgui.ImVec4(0,0,0,0))
+                if imgui.Selectable("##t"..tab.id, isActive, 0, imgui.ImVec2(50 * sc, 45 * sc)) then ui.nextTab = tab.id end
+                imgui.PopStyleColor(2)
+                drawTabIcon(dl, cPos, tab.id, 45 * sc, isActive and accentU32 or 0x99A0A0A0)
+                imgui.Spacing()
+            end
+            imgui.SetCursorPosY(imgui.GetWindowHeight() - 30 * sc)
+            imgui.SetCursorPosX(10 * sc)
+            local loginStr = ffi.string(st.authLoginBuf)
+            imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1, 1, 1, 0.4))
+            imgui.Text(u8(loginStr ~= "" and loginStr or "Guest"))
+            imgui.PopStyleColor()
+        imgui.EndChild()
+
+        imgui.SameLine()
+        imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, ui.animAlpha * ui.tabAlpha)
+        imgui.BeginChild("##MainContent", imgui.ImVec2(-1, -1), false)
+            imgui.SetCursorPosY(15 * sc); imgui.SetCursorPosX((imgui.GetWindowWidth() - imgui.CalcTextSize("B A N K R O L L").x) / 2)
+            imgui.Text("b a n k r o l l"); imgui.Separator(); imgui.Spacing(); imgui.Indent(15 * sc)
+
+            if ui.selectedTab == "Assist" then
+                imgui.Checkbox(u8"Включить Silent Aim", st.aim_state); imgui.SameLine(250 * sc)
+                imgui.Checkbox(u8"Отображать радиус FOV", st.aim_drawfov); imgui.Separator()
+                imgui.PushItemWidth(250 * sc)
+                imgui.SliderFloat(u8"Радиус захвата (FOV)", st.aim_fov, 0.0, 80.0)
+                imgui.SliderFloat(u8"Шанс попадания (%)", st.aim_hit, 0.0, 100.0)
+                imgui.PopItemWidth(); imgui.Spacing(); imgui.Separator(); imgui.Spacing()
+                
+                imgui.Columns(2, "##aim_cols", false)
+                imgui.Checkbox(u8"Игнорировать объекты", st.aim_ignoreobj); imgui.Checkbox(u8"Игнорировать транспорт", st.aim_ignoreveh)
+                if imgui.Checkbox(u8"Прострел стен (Wallshot)", st.aim_wallshot) then writeWallshot(st.aim_wallshot[0]) end
+                imgui.Checkbox(u8"Стрельба от бедра", st.aim_fromthehip)
+                imgui.NextColumn()
+                imgui.Checkbox(u8"Cam Bypass (Для админов)", st.aim_cumbypass); imgui.Checkbox(u8"Синхронизировать поворот", st.aim_syncrot)
+                imgui.Checkbox(u8"Синхронизировать AimZ", st.aim_syncaimz); imgui.Checkbox(u8"Фейковый таргет", st.aim_faketarget)
+                imgui.Columns(1); imgui.Spacing(); imgui.Separator()
+                
+                imgui.TextDisabled(u8"Настройки разброса:"); imgui.PushItemWidth(120 * sc)
+                imgui.SliderFloat("Min Spread", st.aim_minspread, -0.15, 0.0); imgui.SameLine()
+                imgui.SliderFloat("Max Spread", st.aim_maxspread, 0.0, 0.15); imgui.PopItemWidth()
+
+            elseif ui.selectedTab == "Visuals" then
+                imgui.Checkbox(t"wh_always", st.alwaysWH); imgui.Separator()
+                imgui.Columns(2, "##vis_columns", false)
+                imgui.BeginChild("##G_Box", imgui.ImVec2(-5, 260 * sc), true)
+                    imgui.TextDisabled(u8"Геометрия:"); imgui.Text(t"boxes")
+                    imgui.PushItemWidth(150 * sc)
+                    local boxStyles = {u8"Выключено", u8"2D Box", u8"3D Box"}
+                    if imgui.BeginCombo("##box_style", boxStyles[st.boxStyleCombo[0] + 1]) then
+                        for i, name in ipairs(boxStyles) do
+                            if imgui.Selectable(name, st.boxStyleCombo[0] == i - 1) then st.boxStyleCombo[0] = i - 1 end
+                        end
+                        imgui.EndCombo()
+                    end
+                    imgui.PopItemWidth()
+                    imgui.Checkbox(t"head_circle", st.showHeadCircle); imgui.Checkbox(t"chams", st.showChams)
+                    imgui.Spacing(); imgui.Separator(); imgui.Spacing()
+                    imgui.Text(t"box_col"); imgui.ColorEdit4("##bcol", st.boxColor, imgui.ColorEditFlags.NoInputs)
+                    imgui.Text(t"chams_col"); imgui.ColorEdit4("##ccol", st.chamsColor, imgui.ColorEditFlags.NoInputs)
+                imgui.EndChild(); imgui.NextColumn()
+                imgui.BeginChild("##F_Box", imgui.ImVec2(-5, 260 * sc), true)
+                    imgui.TextDisabled(u8"Данные:")
+                    imgui.Checkbox(t"names", st.showNames); imgui.Checkbox(t"hp", st.showHpBar); imgui.Checkbox(t"weapon", st.showWeapon)
+                imgui.EndChild(); imgui.Columns(1)
+
+            elseif ui.selectedTab == "Configs" then
+                imgui.Text(t"cfg_mgr"); imgui.PushItemWidth(-1)
+                imgui.InputTextWithHint("##cfgname", t"cfg_name", st.configNameBuffer, 128); imgui.PopItemWidth()
+                if imgui.Button(t"cfg_create", imgui.ImVec2(-1, 35 * sc)) then
+                    local n = ffi.string(st.configNameBuffer); if #n > 0 then saveConfig(n); st.configNameBuffer[0] = 0 end
+                end
+                imgui.Separator(); imgui.BeginChild("##ListScroll", imgui.ImVec2(0, 0), true)
+                for _, file in ipairs(configList) do
+                    local n = tostring(file):gsub("%.json", "")
+                    
+                    -- ИСПРАВЛЕНО: Выравнивание текста и кнопок, чтобы не касались линий
+                    imgui.AlignTextToFramePadding() 
+                    imgui.Text(n)
+                    imgui.SameLine(imgui.GetWindowWidth() - 220 * sc)
+                    
+                    if imgui.Button(u8"Загрузить##"..n, imgui.ImVec2(75*sc, 22*sc)) then loadConfig(n) end; imgui.SameLine()
+                    if imgui.Button(u8"Сохр##"..n, imgui.ImVec2(50*sc, 22*sc)) then saveConfig(n) end; imgui.SameLine()
+                    if imgui.Button(u8"Уд##"..n, imgui.ImVec2(35*sc, 22*sc)) then os.remove(config_dir .. file); updateConfigList() end
+                end
+                imgui.EndChild()
+
+            elseif ui.selectedTab == "Diapazon" then
+                imgui.Checkbox(t"diap_show", st.showDiapazonList); imgui.Separator()
+                imgui.InputTextWithHint("##fnick", t"friend_nick", st.addFriendBuffer, 128)
+                if imgui.Button(t"add_btn", imgui.ImVec2(-1, 35 * sc)) then
+                    local n = ffi.string(st.addFriendBuffer); if #n > 0 then table.insert(friendsList, n); st.addFriendBuffer[0] = 0 end
+                end
+                imgui.BeginChild("##FriendsScroll", imgui.ImVec2(0,0), true)
+                for i, n in ipairs(friendsList) do
+                    if imgui.Button(" DEL ##"..i) then table.remove(friendsList, i) end
+                    imgui.SameLine(); imgui.Text(u8(n))
+                end
+                imgui.EndChild()
+
+            elseif ui.selectedTab == "Themes" then
+                imgui.Text(t"lang_sel")
+                if imgui.Button(u8"[RU] Русский", imgui.ImVec2(140*sc, 30*sc)) then st.currentLanguage[0] = 0 end
+                imgui.SameLine(); if imgui.Button(u8"[EN] English", imgui.ImVec2(140*sc, 30*sc)) then st.currentLanguage[0] = 1 end
+                imgui.Separator(); imgui.Text(t"scale_sel")
+                if imgui.Button(" - ", imgui.ImVec2(40*sc, 30*sc)) then st.uiScale[0] = math.max(0.6, st.uiScale[0] - 0.1) end
+                imgui.SameLine(); imgui.Text(string.format("  %.1f  ", st.uiScale[0])); imgui.SameLine()
+                if imgui.Button(" + ", imgui.ImVec2(40*sc, 30*sc)) then st.uiScale[0] = math.min(1.8, st.uiScale[0] + 0.1) end
+                imgui.Separator(); imgui.Checkbox(t"wm_show", st.showWatermark)
+                if st.showWatermark[0] then
+                    imgui.Indent(25*sc)
+                    imgui.Checkbox(t"wm_nick", st.wmShowNick); imgui.SameLine(); imgui.Checkbox(t"wm_ping", st.wmShowPing)
+                    imgui.Checkbox(t"wm_time", st.wmShowTime); imgui.SameLine(); imgui.Checkbox(t"wm_fps", st.wmShowFPS)
+                    imgui.PushItemWidth(150 * sc); imgui.SliderInt(u8"Прозрачность", st.wmOpacity, 50, 255); imgui.PopItemWidth()
+                    imgui.Unindent(25*sc)
+                end
+                imgui.Separator(); imgui.Text(t"theme_sel")
+                for i, th in ipairs(themes) do
+                    if imgui.Button(th.name.."##"..i, imgui.ImVec2(180 * sc, 30 * sc)) then ui.currentTheme = i end
+                    if i % 2 ~= 0 then imgui.SameLine() end
+                end
+            
+            elseif ui.selectedTab == "About" then
+                imgui.TextColored(theme.accent, "bankroll project")
+                imgui.Separator(); imgui.Spacing()
+                imgui.Text("Author: Ryodeu")
+                imgui.Text("Version: 1.3 (Perfected Edition)")
+                imgui.Text("Date: " .. os.date("%d.%m.%Y"))
+                imgui.Spacing(); imgui.TextDisabled("Designed for seamless gameplay.")
+            end
+            imgui.Unindent(15 * sc)
+        imgui.EndChild()
+        imgui.PopStyleVar()
+    imgui.End()
+
+    if (ui.selectedTab == "Visuals" or ui.selectedTab == "Assist") and (st.renderWindow[0] or ui.animAlpha > 0.01) then
+        imgui.SetNextWindowPos(imgui.ImVec2(mainPos.x + mainSize.x + 12*sc, mainPos.y), imgui.Cond.Always)
+        imgui.SetNextWindowSize(imgui.ImVec2(300 * sc, mainSize.y), imgui.Cond.Always)
+        imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, ui.animAlpha * ui.tabAlpha)
+        imgui.Begin("##PreviewWindow", nil, imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize)
+            local pDl, pPos = imgui.GetWindowDrawList(), imgui.GetWindowPos()
+            imgui.SetCursorPosY(15 * sc); imgui.SetCursorPosX((300 * sc - imgui.CalcTextSize(t"preview_title").x) / 2)
+            imgui.Text(t"preview_title"); imgui.Separator()
+
+            if previewTexture then
+                local imgW, imgH = 200 * sc, 400 * sc
+                imgui.SetCursorPos(imgui.ImVec2((300*sc - imgW)/2, 60*sc))
+                imgui.Image(previewTexture, imgui.ImVec2(imgW, imgH))
+            end
+            
+            local boxColorU32 = imgui.ColorConvertFloat4ToU32(imgui.ImVec4(st.boxColor[0], st.boxColor[1], st.boxColor[2], st.boxColor[3]))
+            local chamsColorU32 = imgui.ColorConvertFloat4ToU32(imgui.ImVec4(st.chamsColor[0], st.chamsColor[1], st.chamsColor[2], st.chamsColor[3]))
+            local whiteU32 = 0xFFFFFFFF
+            
+            local model_x = pPos.x + 105 * sc
+            local model_y = pPos.y + 70 * sc
+            local model_h = 360 * sc
+            local model_w = 90 * sc
+            
+            if st.showChams[0] then drawPreviewSkeleton(pDl, pPos, sc, chamsColorU32) end
+            if st.boxStyleCombo[0] == 1 then -- 2D Box
+                pDl:AddRect(imgui.ImVec2(model_x, model_y), imgui.ImVec2(model_x + model_w, model_y + model_h), boxColorU32, 4.0, 15, 2.0 * sc)
+            elseif st.boxStyleCombo[0] == 2 then -- 3D Box
+                drawPreview3DBox(pDl, pPos, sc, boxColorU32)
+            end
+            
+            if st.showHeadCircle[0] then
+                local head_pos = imgui.ImVec2(pPos.x + 150 * sc, pPos.y + 75 * sc)
+                pDl:AddCircle(head_pos, 12 * sc, boxColorU32, 16, 2.0 * sc)
+            end
+            
+            if st.showHpBar[0] then
+                local hp_bar_x = model_x - 8 * sc
+                pDl:AddRectFilled(imgui.ImVec2(hp_bar_x, model_y), imgui.ImVec2(hp_bar_x + 4 * sc, model_y + model_h), 0x99000000)
+                pDl:AddRectFilled(imgui.ImVec2(hp_bar_x, model_y + model_h * 0.25), imgui.ImVec2(hp_bar_x + 4 * sc, model_y + model_h), 0xFF00FF00)
+            end
+            
+            if st.showNames[0] then
+                local nameText = u8("Nickname (100) [10.0m]")
+                local textSize = imgui.CalcTextSize(nameText)
+                pDl:AddText(imgui.ImVec2(pPos.x + (300*sc - textSize.x)/2, model_y - 22 * sc), whiteU32, nameText)
+            end
+            
+            if st.showWeapon[0] then
+                local weaponText = u8("M4")
+                local textSize = imgui.CalcTextSize(weaponText)
+                pDl:AddText(imgui.ImVec2(pPos.x + (300*sc - textSize.x)/2, model_y + model_h + 8 * sc), whiteU32, weaponText)
+            end
+
+        imgui.End(); imgui.PopStyleVar()
+    end
+end)
+
+-- ================= [ ЯДРО СКРИПТА ] =================
+function main()
+    while not isSampAvailable() do wait(100) end
+    updateConfigList()
+    if doesFileExist(config_dir .. "default.json") then loadConfig("default") end
+    
+    local fESP = renderCreateFont("Arial Black", 9, 12)
+    local fWater = renderCreateFont("Verdana", 10, 14)
+    local fDiap = renderCreateFont("Segoe UI", 11, 14)
+    local fBoot = renderCreateFont("Arial", 28, 12)
+    
+    sampRegisterChatCommand("bank", function()
+        if not ui.isLoggedIn then return end
+        st.renderWindow[0] = not st.renderWindow[0]
+        sampSetCursorMode(st.renderWindow[0] and 3 or 0)
+    end)
+    
+    lua_thread.create(function()
+        while true do
+            local result, id = sampGetPlayerIdByCharHandle(PLAYER_PED)
+            if result then myNick = sampGetPlayerNickname(id) end
+            local active_friends = {}
+            for _, nick in ipairs(friendsList) do
+                for i = 0, 1000 do
+                    if sampIsPlayerConnected(i) and sampGetPlayerNickname(i) == nick then
+                        table.insert(active_friends, string.format("%s [%d]", nick, i)); break
+                    end
+                end
+            end
+            diapazonInGame = active_friends; wait(1500)
+        end
+    end)
+    
+    while true do
+        wait(0)
+        
+        if ui.isBootAnimating then
+            local sw, sh = getScreenResolution()
+            local text = "b a n k r o l l"
+            ui.bootAnimProgress = ui.bootAnimProgress + 0.0007
+            
+            if ui.bootAnimProgress >= 1.0 then
+                ui.isBootAnimating = false
+                st.renderWindow[0] = true
+                sampSetCursorMode(3)
+            end
+
+            local tLen = renderGetFontDrawTextLength(fBoot, text)
+            local posX = (sw - tLen) / 2
+            local posY = (sh / 2) - 20
+            
+            local alpha = 255
+            if ui.bootAnimProgress < 0.2 then
+                alpha = math.floor(255 * (ui.bootAnimProgress / 0.2))
+            elseif ui.bootAnimProgress > 0.8 then
+                alpha = math.floor(255 * ((1.0 - ui.bootAnimProgress) / 0.2))
+            end
+            if alpha < 0 then alpha = 0 end
+            
+            local color = bit.bor(bit.lshift(alpha, 24), 0xFFFFFF)
+            renderFontDrawText(fBoot, text, posX, posY + 5, color)
+        end
+
+        if isKeyJustPressed(vkeys.VK_INSERT) and ui.isLoggedIn and not ui.isBootAnimating then
+            st.renderWindow[0] = not st.renderWindow[0]; sampSetCursorMode(st.renderWindow[0] and 3 or 0)
+        end
+
+        if ui.isLoggedIn and not ui.isBootAnimating then
+            local weapon = getWeapon()
+            if st.aim_state[0] and weapon then
+                local sight_2d, sight_3d = getSightPos(), vector3d(convertScreenCoordsToWorld3D(getSightPos().x, getSightPos().y, 1))
+                local tdist = st.aim_fov[0] * 10
+                
+                -- ИСПРАВЛЕНО: Теперь FOV рисуется точным кругом с помощью renderDrawPolygon
+                if st.aim_drawfov[0] and (isKeyDown(vkeys.VK_RBUTTON) or isKeyDown(vkeys.VK_LBUTTON)) then
+                    local th = themes[ui.currentTheme] or themes[1]
+                    local fovColor = ImVec4toARGB(th.accent, 255)
+                    renderDrawPolygon(sight_2d.x, sight_2d.y, tdist, tdist, 60, 0, fovColor)
+                end
+                
+                local temp_bones = {}
+                for k, v in pairs(targetBones) do
+                    if v[0] then
+                        for _, boneInfo in ipairs(skeleton) do
+                            if boneInfo.n == k then
+                                for _, boneId in ipairs(boneInfo.id) do
+                                    table.insert(temp_bones, boneId)
+                                end
+                            end
+                        end
+                    end
+                end
+                if #temp_bones == 0 then temp_bones = {31, 3, 4} end
+                
+                local closest_dist_sight = 99999
+                legit = nil
+                for _, ped in ipairs(getAllChars()) do
+                    if ped ~= PLAYER_PED and isCharOnScreen(ped) then
+                        local result, id = sampGetPlayerIdByCharHandle(ped)
+                        if result then
+                            for _, bone in ipairs(temp_bones) do
+                                local peds_bone = getBodyPartCoordinates(bone, ped)
+                                local bone_2d_x, bone_2d_y = convert3DCoordsToScreen(peds_bone:get())
+                                local dist_sight = getDistanceBetweenCoords2d(bone_2d_x, bone_2d_y, sight_2d.x, sight_2d.y)
+                                local my_coords_x, my_coords_y, my_coords_z = getCharCoordinates(PLAYER_PED)
+                                local dist = getDistanceBetweenCoords3d(my_coords_x, my_coords_y, my_coords_z, peds_bone:get())
+                                
+                                -- ИСПРАВЛЕНО: Wallshot логика. Если галочка включена, пропускаем проверку видимости.
+                                local isVisible = isLineOfSightClear(my_coords_x, my_coords_y, my_coords_z, peds_bone.x, peds_bone.y, peds_bone.z, not st.aim_ignoreobj[0], not st.aim_ignoreveh[0], false, true, false)
+                                
+                                if dist_sight < tdist and dist < weapon.dist and dist_sight < closest_dist_sight and not isCharDead(ped) and not sampIsPlayerPaused(id) and (st.aim_wallshot[0] or isVisible) then
+                                    closest_dist_sight = dist_sight
+                                    legit = { dist = dist, dist_sight = dist_sight, bone_num = bone, bone = peds_bone, ped = ped, id = id }
+                                end
+                            end
+                        end
+                    end
+                end
+            else legit = nil end
+            
+            if st.showWatermark[0] then drawStylishWatermark(fWater, myNick, 0xFFFFFFFF) end
+            
+            if st.showDiapazonList[0] and #diapazonInGame > 0 then
+                local resX, resY = getScreenResolution()
+                local startY = resY / 2 - (#diapazonInGame * 24) / 2
+                for i, text in ipairs(diapazonInGame) do renderFontDrawText(fDiap, text, 25, startY + (i-1)*24, 0xFFFFFFFF) end
+            end
+            
+            local activateESP = st.alwaysWH[0] or (isKeyDown(vkeys.VK_1) and not sampIsChatInputActive() and not sampIsDialogActive())
+            for i = 0, 1000 do
+                if sampIsPlayerConnected(i) then
+                    local exists, char = sampGetCharHandleBySampPlayerId(i)
+                    if exists and char ~= PLAYER_PED and doesCharExist(char) then
+                        drawVisuals(char, i, sampGetPlayerNickname(i), activateESP, fESP)
+                    end
+                end
+            end
+        end
+    end
+end
